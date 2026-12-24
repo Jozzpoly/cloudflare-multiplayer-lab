@@ -190,10 +190,16 @@ function publicRoomSnapshot() {
   };
 }
 
+let renderedRoomsKey = null;
+
 function renderPublicRooms() {
   if (entryMode !== "host") return;
-  publicRoomList.replaceChildren();
-  for (const room of publicRoomState.rooms) {
+  // The list refreshes every 1.2 s. A refresh that changed nothing must leave the cards alone: a card replaced between press and release loses the click.
+  const key = JSON.stringify([publicRoomState.rooms, publicRoomState.rooms.map((room) => readWorldV0StoredSession(room.id)), enterButton.disabled, boot.classList.contains("compact")]);
+  const changed = key !== renderedRoomsKey;
+  renderedRoomsKey = key;
+  if (changed) publicRoomList.replaceChildren();
+  for (const room of changed ? publicRoomState.rooms : []) {
     const resumableSession = resumableSessionForRoom(room);
     const presentation = worldV0PublicRoomPresentation(room, { resumable: Boolean(resumableSession), session: resumableSession });
     const button = document.createElement("button");

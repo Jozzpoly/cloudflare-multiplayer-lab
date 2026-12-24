@@ -20,6 +20,7 @@ import {
   cameraClipPlanes,
   cameraFogRange,
   cameraRelativeInput,
+  clamp,
   clampOrbit,
   dragOrbit,
   orbitFromOffset,
@@ -141,7 +142,8 @@ renderer.outputColorSpace = THREE.SRGBColorSpace;
 renderer.domElement.style.touchAction = "none";
 renderer.domElement.style.overscrollBehavior = "none";
 viewport.append(renderer.domElement);
-scene.add(new THREE.HemisphereLight(0xb9d7e5, 0x27313a, 2));
+const skyLight = new THREE.HemisphereLight(0xb9d7e5, 0x27313a, 2);
+scene.add(skyLight);
 const sun = new THREE.DirectionalLight(0xffffff, 2.2);
 sun.position.set(7, 13, 9);
 scene.add(sun);
@@ -153,6 +155,21 @@ let selfMesh = null;
 let remoteMesh = null;
 let visualContractBuiltFor = null;
 let spatialCueCount = 0;
+
+// What belongs to this browser alone: where its camera stands, how its picture looks and how far back it draws the other player.
+// Movement, jump, mass and props belong to the authority contract and are guarded bit for bit, so nothing here may reach the simulation.
+const playerView = {
+  distance: 1, // times the default distance of the current orientation
+  pitch: null, // radians; null keeps the default of the current orientation
+  yaw: null,
+  fov: 55, // portrait adds 7
+  lookAbove: 0.42,
+  fog: 1, // times the range from cameraFogRange()
+  self: 0x76d8c0,
+  peer: 0xe7a16e,
+  props: null, // null keeps the three authored tones
+  peerDelayTicks: 12,
+};
 
 const CAMERA_DEFAULT_OFFSETS = {
   desktop: [7.4, 6.3, 8.7],
@@ -178,7 +195,8 @@ function portraitViewport() {
 }
 
 function defaultCameraOrbit() {
-  return orbitFromOffset(portraitViewport() ? CAMERA_DEFAULT_OFFSETS.portrait : CAMERA_DEFAULT_OFFSETS.desktop);
+  const orbit = orbitFromOffset(portraitViewport() ? CAMERA_DEFAULT_OFFSETS.portrait : CAMERA_DEFAULT_OFFSETS.desktop);
+  return clampOrbit({ yaw: playerView.yaw ?? orbit.yaw, pitch: playerView.pitch ?? orbit.pitch, distance: orbit.distance * playerView.distance });
 }
 
 function resetCameraOrbit() {
@@ -295,11 +313,12 @@ function buildSpatialCues(state) {
   }
 }
 
+const floorMaterial = new THREE.MeshStandardMaterial({ color: 0x27343d, roughness: 0.92 });
+
 function buildArenaVisual(contract) {
   if (visualContractBuiltFor === contract.simBuildId) return;
   clearWorldVisuals();
   visualContractBuiltFor = contract.simBuildId;
-  const floorMaterial = new THREE.MeshStandardMaterial({ color: 0x27343d, roughness: 0.92 });
   const wallMaterial = new THREE.MeshStandardMaterial({ color: 0x3d4b55, roughness: 0.84, transparent: true, opacity: 0.56 });
   for (const box of contract.arena.staticBoxes || []) {
     const [hx, hy, hz] = box.halfExtents;
@@ -315,7 +334,7 @@ function buildArenaVisual(contract) {
 }
 
 function createPlayerMesh(isSelf) {
-  const color = isSelf ? 0x76d8c0 : 0xe7a16e;
+  const color = isSelf ? playerView.self : playerView.peer;
   const material = new THREE.MeshStandardMaterial({ color, roughness: 0.56 });
   const group = new THREE.Group();
   const cylinder = new THREE.Mesh(new THREE.CylinderGeometry(0.35, 0.35, 0.9, 14), material);
@@ -334,6 +353,7 @@ function createPlayerMesh(isSelf) {
 }
 
 function propColor(id) {
+  if (playerView.props !== null) return playerView.props;
   const numeric = Number(String(id).replace("prop-", ""));
   if (numeric >= 6 && numeric <= 8) return 0x956a45;
   if (numeric >= 9 && numeric <= 11) return 0xc28f58;
@@ -2651,8 +2671,8 @@ function updateCameraProjection() {
   if (Math.abs(camera.far - clip.far) > 1e-6) { camera.far = clip.far; projectionChanged = true; }
   if (projectionChanged) camera.updateProjectionMatrix();
   if (scene.fog) {
-    scene.fog.near = fogRange.near;
-    scene.fog.far = fogRange.far;
+    scene.fog.near = fogRange.near * playerView.fog;
+    scene.fog.far = fogRange.far * playerView.fog;
   }
 }
 
@@ -2660,7 +2680,7 @@ function updateCamera() {
   if (!selfMesh) return;
   updateCameraProjection();
   const offset = orbitOffset(cameraOrbit);
-  const targetY = selfMesh.position.y + 0.42;
+  const targetY = selfMesh.position.y + playerView.lookAbove;
   camera.position.set(selfMesh.position.x + offset[0], targetY + offset[1], selfMesh.position.z + offset[2]);
   camera.lookAt(selfMesh.position.x, targetY, selfMesh.position.z);
 }
@@ -3266,12 +3286,14 @@ function advanceCameraGimbal(now) {
   cameraOrbit.distance = next.distance;
   cameraOrbit.userAdjusted = true;
 }
+function updateCameraFov() {
+  camera.fov = playerView.fov + (portraitViewport() ? 7 : 0);
+  camera.updateProjectionMatrix();
+}
 function resize() {
-  const portrait = portraitViewport();
   if (!cameraOrbit.userAdjusted) resetCameraOrbit();
   camera.aspect = innerWidth / innerHeight;
-  camera.fov = portrait ? 62 : 55;
-  camera.updateProjectionMatrix();
+  updateCameraFov();
   renderer.setPixelRatio(Math.min(devicePixelRatio || 1, 2));
   renderer.setSize(innerWidth, innerHeight);
 }
@@ -3302,7 +3324,6 @@ updateHud();
 
 // WORLD_V0_INTEGRATED_SMOOTHNESS_V25: production candidate remote presentation state.
 const WORLD_V0_REMOTE_PRESENTATION_REVISION = "world-v0-remote-confirmed-presentation-v1";
-const WORLD_V0_REMOTE_PRESENTATION_DELAY_TICKS = 12;
 const WORLD_V0_REENTRY_RENDER_HOLD_MIN_HIDDEN_MS = 250;
 const WORLD_V0_REENTRY_RENDER_HOLD_MAX_MS = 1500;
 const remotePresentationState = {
@@ -3368,7 +3389,7 @@ function remotePresentationPosition(now, exactPosition) {
     remotePresentationState.mode = "exact-bootstrap";
     return null;
   }
-  const target = phaseEstimate + leadTicks - WORLD_V0_REMOTE_PRESENTATION_DELAY_TICKS;
+  const target = phaseEstimate + leadTicks - playerView.peerDelayTicks;
   remotePresentationState.targetBoundary = target;
   const earliest = anchors[0];
   const latest = anchors[anchors.length - 1];
@@ -3434,7 +3455,7 @@ document.addEventListener("visibilitychange", () => {
 function remotePresentationEvidence() {
   return {
     revision: WORLD_V0_REMOTE_PRESENTATION_REVISION,
-    delayTicks: WORLD_V0_REMOTE_PRESENTATION_DELAY_TICKS,
+    delayTicks: playerView.peerDelayTicks,
     mode: remotePresentationState.mode,
     confirmedAnchorCount: remotePresentationState.anchors.length,
     newestConfirmedBoundary: remotePresentationState.newestConfirmedBoundary,
@@ -3443,4 +3464,49 @@ function remotePresentationEvidence() {
     lastReentryHoldMs: remotePresentationState.lastReentryHoldMs,
     lastReleaseReason: remotePresentationState.lastReleaseReason,
   };
+}
+
+// Jaskinia: to, co należy tylko do tego gracza, staje się jej suwakami, krokami i linkiem (umowa okna, „Gra, która już jest”). Jeden wiersz to jeden suwak.
+// Ruchu, skoku, mas i siły ciążenia tu nie ma: liczy je serwer, a strona razem z nim co do bitu, więc liczba przestawiona u jednego gracza
+// zatrzymałaby mu grę przy pierwszym porównaniu stanu. Poza oknem Jaskini nic się nie wczytuje.
+if (window.parent !== window) {
+  const degree = Math.PI / 180;
+  const home = orbitFromOffset(CAMERA_DEFAULT_OFFSETS.desktop);
+  const hand = WORLD_V0_CAMERA_CONTROL;
+  const hex = (color) => `#${new THREE.Color(color).getHexString()}`;
+  const aim = (axis, value) => { playerView[axis] = value; cameraOrbit[axis] = defaultCameraOrbit()[axis]; };
+  const paint = (mesh, color) => { for (const part of mesh ? [mesh.children[0], mesh.userData.presenceRing] : []) part.material.color.set(color); };
+  const rows = [
+    ["kamera.daleko", { nazwa: "Jak daleko", od: 0.2, do: 100, krok: 0.1, jedn: "m", poza: true }, () => playerView.distance * home.distance, (v) => aim("distance", v / home.distance)],
+    ["kamera.zGory", { nazwa: "Jak bardzo z góry", od: -83, do: 83, krok: 1, jedn: "°" }, () => (playerView.pitch ?? home.pitch) / degree, (v) => aim("pitch", v * degree)],
+    ["kamera.strona", { nazwa: "Z której strony", od: -180, do: 180, krok: 1, jedn: "°" }, () => (playerView.yaw ?? home.yaw) / degree, (v) => aim("yaw", v * degree)],
+    ["kamera.kat", { nazwa: "Kąt widzenia", od: 5, do: 160, krok: 1, jedn: "°" }, () => playerView.fov, (v) => { playerView.fov = clamp(v, 1, 170); updateCameraFov(); }],
+    ["kamera.celuje", { nazwa: "Jak wysoko celuje", od: -5, do: 15, krok: 0.1, jedn: "m" }, () => playerView.lookAbove, (v) => { playerView.lookAbove = v; }],
+    ["reka.wBok", { nazwa: "Czułość w bok", od: 0, do: 3, krok: 0.01, jedn: "°/px" }, () => hand.horizontalDragSensitivity / degree, (v) => { hand.horizontalDragSensitivity = v * degree; }],
+    ["reka.wGore", { nazwa: "Czułość w górę i w dół", od: 0, do: 3, krok: 0.01, jedn: "°/px" }, () => hand.verticalDragSensitivity / degree, (v) => { hand.verticalDragSensitivity = v * degree; }],
+    ["reka.odwrotnie", { nazwa: "Góra z dołem na odwrót" }, () => hand.invertYDefault, (v) => { hand.invertYDefault = v; }],
+    ["reka.kolko", { nazwa: "Kółko: ile na jeden ząbek", od: 0, do: 300, krok: 0.5, jedn: "%" }, () => (Math.exp(hand.wheelZoomExponent * 100) - 1) * 100, (v) => { hand.wheelZoomExponent = Math.log(1 + clamp(v, 0, 1e4) / 100) / 100; }],
+    ["wyglad.slonce", { nazwa: "Słońce", od: 0, do: 20, krok: 0.1 }, () => sun.intensity, (v) => { sun.intensity = v; }],
+    ["wyglad.swiatlo", { nazwa: "Światło z nieba", od: 0, do: 20, krok: 0.1 }, () => skyLight.intensity, (v) => { skyLight.intensity = v; }],
+    ["wyglad.mgla", { nazwa: "Mgła: jak daleko widać", od: 1, do: 300, krok: 1, jedn: "m", poza: true }, () => playerView.fog * 48, (v) => { playerView.fog = clamp(v, 0.5, 1e5) / 48; }],
+    ["wyglad.niebo", { nazwa: "Niebo i mgła" }, () => hex(scene.background), (v) => { scene.background.set(v); scene.fog.color.set(v); }],
+    ["wyglad.ziemia", { nazwa: "Ziemia" }, () => hex(floorMaterial.color), (v) => { floorMaterial.color.set(v); }],
+    ["wyglad.klocki", { nazwa: "Klocki" }, () => playerView.props ?? "#b68a55", (v) => { playerView.props = v === "#b68a55" ? null : v; for (const [id, mesh] of propMeshes) mesh.material.color.set(propColor(id)); }],
+    ["wyglad.ty", { nazwa: "Ty" }, () => hex(playerView.self), (v) => { playerView.self = v; paint(selfMesh, v); }],
+    ["druga.barwa", { nazwa: "Barwa" }, () => hex(playerView.peer), (v) => { playerView.peer = v; paint(remoteMesh, v); }],
+    ["druga.wstecz", { nazwa: "O ile później ją widzisz", od: 0, do: 3000, krok: 10, jedn: "ms" }, () => playerView.peerDelayTicks * STEP_MS, (v) => { playerView.peerDelayTicks = clamp(v, 0, 1e4) / STEP_MS; }],
+  ];
+  const settings = {};
+  const opis = { kamera: { nazwa: "Kamera" }, reka: { nazwa: "Ręka" }, wyglad: { nazwa: "Wygląd, tylko u Ciebie" }, druga: { nazwa: "Druga osoba" } };
+  for (const [path, about, get, set] of rows) {
+    const [group, name] = path.split(".");
+    Object.defineProperty(settings[group] ??= {}, name, { get, set, enumerable: true });
+    opis[path] = { ...about, domyslna: get() };
+  }
+  const sygnaly = () => {
+    const body = localState?.sim?.actorBodies.get(selfSessionId);
+    return body ? { "prędkość m/s": Math.hypot(...bodyLinearVelocity(body)), "ping ms": percentile(rttSamples, 0.5) } : null;
+  };
+  import("https://jaskinia.jozzpoly.workers.dev/jaskinia/jk.js")
+    .then(() => window.jk.podepnij(settings, { nazwa: "MultiWorld: mój widok", format: "multiworld-widok/1", opis, sygnaly }), () => {});
 }

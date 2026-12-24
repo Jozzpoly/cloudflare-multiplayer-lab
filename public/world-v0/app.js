@@ -3145,6 +3145,7 @@ function cameraTouchSpan() {
 
 function beginCameraPointer(event) {
   if (!playing) return;
+  window.focus(); // a cancelled pointerdown does not move focus, so a framed page would not get its keyboard back after a click elsewhere
   if (event.pointerType === "touch") {
     cameraTouchPointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
     try { renderer.domElement.setPointerCapture(event.pointerId); } catch { /* browser may not expose capture */ }
